@@ -124,6 +124,53 @@ async def dismiss_campaign_modal(page):
     except Exception as e:
         logging.warning(f'Campaign modal dismiss skipped: {e}')
 
+TURNSTILE_SELECTOR = 'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [name="cf-turnstile-response"]'
+
+
+async def turnstile_has_token(page) -> bool:
+    try:
+        return bool(await page.evaluate("""
+            () => Array.from(document.querySelectorAll('[name="cf-turnstile-response"]'))
+                .some(el => el.value && el.value.length > 10)
+        """))
+    except Exception:
+        return False
+
+
+async def solve_login_turnstile(page, framework, max_rounds=3):
+    """Solve the Cloudflare Turnstile on the XServer login page (if present)."""
+    try:
+        await page.wait_for_selector(TURNSTILE_SELECTOR, state='attached', timeout=10000)
+    except Exception:
+        logging.info('No Turnstile detected on login page, skipping.')
+        return True
+
+    # Managed Turnstile may pass automatically; give it a few seconds first.
+    for _ in range(6):
+        if await turnstile_has_token(page):
+            logging.info('Login Turnstile passed automatically.')
+            return True
+        await asyncio.sleep(1)
+
+    for i in range(1, max_rounds + 1):
+        logging.info(f'Solving login Turnstile, round {i}/{max_rounds}...')
+        try:
+            async with ClickSolver(framework=framework, page=page) as solver:
+                await solver.solve_captcha(captcha_container=page, captcha_type=CaptchaType.CLOUDFLARE_TURNSTILE)
+        except Exception as e:
+            logging.warning(f'Login Turnstile solve exited: {e}')
+        for _ in range(8):
+            if await turnstile_has_token(page):
+                logging.info('Login Turnstile solved.')
+                return True
+            await asyncio.sleep(1)
+        await asyncio.sleep(2)
+
+    logging.warning('Login Turnstile token not obtained; will still try to log in.')
+    await capture_debug_context(page, 'login_turnstile_failed')
+    return False
+
+
 def get_free_local_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(('127.0.0.1', 0))
@@ -267,6 +314,8 @@ async def main():
             await page.locator('#memberid').fill(email)
             await page.locator('#user_password').fill(password)
             
+            await solve_login_turnstile(page, framework)
+
             logging.info('Logging in...')
             login_btn = page.locator('text="ログインする"')
             try:
